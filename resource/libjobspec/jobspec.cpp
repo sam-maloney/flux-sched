@@ -22,6 +22,10 @@ extern "C" {
 #include <string_view>
 #include <unordered_map>
 
+extern "C" {
+#include <jansson.h>
+}
+
 using namespace Flux::Jobspec;
 using namespace std::string_view_literals;
 
@@ -45,81 +49,102 @@ parse_error::parse_error (const YAML::Node &node, const char *msg)
 }
 
 namespace {
+/* Convert a scalar YAML node to the equivalent JSON value.  Strings are
+ * preserved so that RFC 22 idsets and RFC 45 ranges may be used, and
+ * non-integer scalars are passed through as strings so that libresourcecount
+ * reports the error.
+ */
+json_t *yaml_scalar_to_json (const YAML::Node &node)
+{
+    try {
+        return json_integer (node.as<long long> ());
+    } catch (const YAML::Exception &) {
+        try {
+            return json_string (node.as<std::string> ().c_str ());
+        } catch (const YAML::Exception &) {
+            throw parse_error (node, "count must be an integer or string");
+        }
+    }
+}
+
+/* Convert a YAML resource count node to a JSON object of the form expected by
+ * resourcecount_create().  An exception is thrown if the node is malformed,
+ * otherwise the caller owns the returned reference.
+ */
+json_t *yaml_count_to_json (const YAML::Node &cnode)
+{
+    json_t *json_count = nullptr;
+
+    if (cnode.IsScalar ())
+        return yaml_scalar_to_json (cnode);
+    if (!cnode.IsMap ())
+        throw parse_error (cnode, "count is not a scalar or mapping");
+    if (!(json_count = json_object ()))
+        throw std::bad_alloc ();
+
+    for (auto &&kv : cnode) {
+        std::string key;
+        try {
+            key = kv.first.as<std::string> ();
+        } catch (const YAML::Exception &) {
+            json_decref (json_count);
+            throw parse_error (kv.first, "count keys must be strings");
+        }
+        if (key == "operator") {
+            std::string oper;
+            try {
+                oper = kv.second.as<std::string> ();
+            } catch (const YAML::Exception &) {
+                json_decref (json_count);
+                throw parse_error (kv.second, "Value of \"operator\" must be a scalar");
+            }
+            if (oper.size () != 1) {
+                json_decref (json_count);
+                throw parse_error (kv.second, "\"operator\" must be a single character");
+            }
+            json_object_set_new (json_count, "operator", json_string (oper.c_str ()));
+        } else if (key == "min" || key == "max" || key == "operand") {
+            long long value;
+            try {
+                value = kv.second.as<long long> ();
+            } catch (const YAML::Exception &) {
+                json_decref (json_count);
+                std::string msg = "Value of \"" + key + "\" must be an integer";
+                throw parse_error (kv.second, msg.c_str ());
+            }
+            json_object_set_new (json_count, key.c_str (), json_integer (value));
+        }
+        /* Unknown keys are ignored, as they were before the switch to
+         * libresourcecount.
+         */
+    }
+    return json_count;
+}
+}  // namespace
+
+namespace {
 void parse_yaml_count (Resource &res, const YAML::Node &cnode)
 {
-    /* count can have an unsigned integer value */
-    if (cnode.IsScalar ()) {
-        res.count.min = cnode.as<unsigned> ();
-        res.count.max = res.count.min;
-        return;
-    }
+    json_error_t error{};
+    json_t *json_count;
+    struct resourcecount *count;
 
-    /* or count may be a more complicated verbose form */
-    if (!cnode.IsMap ()) {
-        throw parse_error (cnode, "count is not a mapping");
-    }
+    /* RFC 14: the operator and operand keys must both be present if either
+     * is specified.  libresourcecount defaults one when only the other is
+     * given, so enforce this here.
+     */
+    if (cnode.IsMap ()
+        && cnode["operator"].IsDefined () != cnode["operand"].IsDefined ())
+        throw parse_error (cnode,
+                           "\"operator\" and \"operand\" must both be specified or both "
+                           "be omitted");
 
-    /* Verify existence of required entries */
-    if (!cnode["min"]) {
-        throw parse_error (cnode, "Key \"min\" missing from count");
-    }
-    if (!cnode["min"].IsScalar ()) {
-        throw parse_error (cnode["min"], "Value of \"min\" must be a scalar");
-    }
-    if (cnode["max"] || cnode["operator"] || cnode["operand"]) {
-        if (!cnode["max"] || !cnode["operator"] || !cnode["operand"]) {
-            throw parse_error (cnode,
-                               "All or none of \"max\", \"operator\", and \"operand\" must be "
-                               "specified");
-        }
-        if (!cnode["max"].IsScalar ()) {
-            throw parse_error (cnode["max"], "Value of \"max\" must be a scalar");
-        }
-        if (!cnode["operator"].IsScalar ()) {
-            throw parse_error (cnode["operator"], "Value of \"operator\" must be a scalar");
-        }
-        if (!cnode["operand"].IsScalar ()) {
-            throw parse_error (cnode["operand"], "Value of \"operand\" must be a scalar");
-        }
-        res.count.max = cnode["max"].as<unsigned> ();
-        res.count.oper = cnode["operator"].as<char> ();
-        res.count.operand = cnode["operand"].as<int> ();
-    }
-
-    /* Validate values of entries */
-    res.count.min = cnode["min"].as<unsigned> ();
-    if (cnode["min"].as<long long> () < 1) {
-        throw parse_error (cnode["min"], "\"min\" must be greater than zero");
-    }
-    if (cnode["max"] && cnode["max"].as<long long> () < cnode["min"].as<long long> ()) {
-        throw parse_error (cnode["max"], "\"max\" must be greater than or equal to \"min\"");
-    }
-    switch (res.count.oper) {
-        case '+':
-            if (res.count.operand < 1) {
-                throw parse_error (cnode["operand"],
-                                   "\"operand\" must be greater than zero for addition '+'");
-            }
-            break;
-        case '*':
-            if (res.count.operand < 2) {
-                throw parse_error (cnode["operand"],
-                                   "\"operand\" must be greater than one for multiplication '*'");
-            }
-            break;
-        case '^':
-            if (res.count.operand < 2) {
-                throw parse_error (cnode["operand"],
-                                   "\"operand\" must be greater than one for exponentiation '^'");
-            }
-            if (res.count.min < 2) {
-                throw parse_error (cnode["min"],
-                                   "\"min\" must be greater than one for exponentiation '^'");
-            }
-            break;
-        default:
-            throw parse_error (cnode["operator"], "Invalid count operator");
-    }
+    json_count = yaml_count_to_json (cnode);
+    count = resourcecount_create (json_count, &error);
+    json_decref (json_count);
+    if (!count)
+        throw parse_error (cnode, error.text);
+    res.count = ResourceCount (count);
 }
 }  // namespace
 
@@ -489,14 +514,16 @@ std::ostream &Flux::Jobspec::operator<< (std::ostream &s, Jobspec const &jobspec
     return s;
 }
 
+std::ostream &Flux::Jobspec::operator<< (std::ostream &s, ResourceCount const &count)
+{
+    s << count.encode ();
+    return s;
+}
+
 std::ostream &Flux::Jobspec::operator<< (std::ostream &s, Resource const &resource)
 {
     s << "- type: " << resource.type << std::endl;
-    s << "  count:" << std::endl;
-    s << "    min: " << resource.count.min << std::endl;
-    s << "    max: " << resource.count.max << std::endl;
-    s << "    operator: " << resource.count.oper << std::endl;
-    s << "    operand: " << resource.count.operand << std::endl;
+    s << "  count: " << resource.count << std::endl;
     if (resource.unit.size () > 0)
         s << "  unit: " << resource.unit << std::endl;
     if (resource.label.size () > 0)
